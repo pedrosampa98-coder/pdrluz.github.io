@@ -12,13 +12,14 @@ const G = [
 ];
 const EDGE = [[0, 139], [139, 283], [283, 438], [438, 590], [590, 765], [805, 940], [940, 1090], [1090, 1230]];
 const $ = s => document.querySelector(s), root = document.documentElement;
-// quem desliga animações no sistema vê o site parado, com um botão para ligar. O rastro curto do scroll funciona sempre.
+// quem desliga animações no sistema vê o letreiro parado, mas as prévias dos trabalhos passam. O botão liga tudo ou desliga tudo.
+// O rastro curto do scroll funciona sempre.
 const calm = matchMedia('(prefers-reduced-motion:reduce)').matches;
-let chose = false; try { chose = localStorage.anim === '1'; } catch (e) {}
-const still = calm && !chose;
+let chose = null; try { chose = localStorage.anim; } catch (e) {}
+const still = calm && chose !== '1', loops = !calm || chose !== '0';
 root.classList.toggle('still', still);
 const sw = $('#anim');
-if (calm) { sw.hidden = false; sw.textContent = still ? sw.dataset.on : sw.dataset.off; sw.onclick = () => { try { still ? localStorage.anim = '1' : localStorage.removeItem('anim'); } catch (e) {} location.reload(); }; }
+if (calm) { sw.hidden = false; sw.textContent = still ? sw.dataset.on : sw.dataset.off; sw.onclick = () => { try { localStorage.anim = still ? '1' : '0'; } catch (e) {} location.reload(); }; }
 const light = () => root.dataset.theme === 'light';
 const word = $('.word');
 word.setAttribute('viewBox', '0 -2 1228 154');
@@ -86,7 +87,7 @@ function size() {
   const r = cv.getBoundingClientRect(), m = mark.getBoundingClientRect(), q = Math.min(2, devicePixelRatio || 1);
   W = r.width; H = r.height; cv.width = W * q; cv.height = H * q;
   two = m.width / m.height < 4; ox = m.left - r.left; oy = m.top - r.top; sc = m.width / (two ? 756 : 1226);
-  R = Math.min(.5, 480 / W); bw = Math.ceil(W * R); bh = Math.ceil(H * R);
+  R = Math.min(.8, Math.sqrt(120000 / (W * H))); bw = Math.ceil(W * R); bh = Math.ceil(H * R);
   cov.width = out.width = bw; cov.height = out.height = bh;
   tiny.width = Math.ceil(bw / 6); tiny.height = Math.ceil(bh / 6);
   acc = ECHO.map(() => new Float32Array(bw * bh)); tmp = new Float32Array(bw * bh); img = olx.createImageData(bw, bh);
@@ -150,6 +151,41 @@ function blur(a, w, h, sigma) {
   return a;
 }
 const work = [];
+// O rastro é calculado pequeno e ampliado aqui na placa de vídeo: primeiro a alfa, com curva suave (bicúbica),
+// e só depois a cor, na resolução da tela. Assim as faixas de cor não ficam serrilhadas. Sem WebGL2, usa o caminho simples.
+const gpu = (() => {
+  const c = document.createElement('canvas'), gl = c.getContext('webgl2', { antialias: false, preserveDrawingBuffer: true }); if (!gl) return null;
+  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+  const p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, `#version 300 es
+out vec2 uv; void main(){ vec2 v = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.; uv = vec2(v.x, 1. - v.y); gl_Position = vec4(v * 2. - 1., 0, 1); }`));
+  gl.attachShader(p, sh(gl.FRAGMENT_SHADER, `#version 300 es
+precision highp float; in vec2 uv; out vec4 o; uniform sampler2D A, P;
+vec2 soft(vec2 u){ vec2 n = vec2(textureSize(A, 0)), x = u * n - .5, f = fract(x); x -= f; vec2 f2 = f * f, f3 = f2 * f, g = 1. - f;
+  vec2 w0 = g * g * g / 6., w1 = (4. - 6. * f2 + 3. * f3) / 6., w3 = f3 / 6., w2 = 1. - w0 - w1 - w3, s0 = w0 + w1, s1 = w2 + w3;
+  vec2 a = (x - .5 + w1 / s0) / n, b = (x + 1.5 + w3 / s1) / n;
+  return mix(mix(texture(A, b).rg, texture(A, vec2(a.x, b.y)).rg, s0.x), mix(texture(A, vec2(b.x, a.y)).rg, texture(A, a).rg, s0.x), s0.y); }
+vec3 pal(float a){ return texture(P, vec2((a * 255. + .5) / 256., .5)).rgb; }
+void main(){ vec2 a = clamp(soft(uv), 0., 1.); float d = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715)))) - .5;
+  float al = a.g + a.r * (1. - a.g); vec3 c = pal(a.g) * a.g + pal(a.r) * a.r * (1. - a.g);
+  o = al < .002 ? vec4(0) : clamp(vec4(c, al) + d / 255., 0., 1.); o.rgb = min(o.rgb, o.a); }`));
+  gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) return null;
+  gl.useProgram(p); gl.uniform1i(gl.getUniformLocation(p, 'A'), 0); gl.uniform1i(gl.getUniformLocation(p, 'P'), 1); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  [0, 1].forEach(i => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, gl.createTexture()); for (const k of ['MIN_FILTER', 'MAG_FILTER']) gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + k], gl.LINEAR); for (const k of ['WRAP_S', 'WRAP_T']) gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + k], gl.CLAMP_TO_EDGE); });
+  let pair = new Float32Array(0);
+  return (w, pal) => {
+    if (gl.isContextLost()) return null;
+    if (c.width !== cv.width || c.height !== cv.height) { c.width = cv.width; c.height = cv.height; }
+    const n = bw * bh; if (pair.length !== n * 2) pair = new Float32Array(n * 2);
+    for (let i = 0, j = 0; i < n; i++) { pair[j++] = w[0][i]; pair[j++] = w[1][i]; }
+    gl.viewport(0, 0, c.width, c.height);
+    gl.activeTexture(gl.TEXTURE0); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16F, bw, bh, 0, gl.RG, gl.FLOAT, pair);
+    gl.activeTexture(gl.TEXTURE1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB8, 256, 1, 0, gl.RGB, gl.UNSIGNED_BYTE, pal);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    return c;
+  };
+})();
+let shot = out; // a imagem pronta do rastro, vinda da placa de vídeo ou do caminho simples
 function effect(now) {
   const dt = Math.min(.1, Math.max(.001, now - prev)); prev = now;
   // 1. o que cada letra cobre durante este quadro (letras caindo + quedas invisíveis).
@@ -180,11 +216,16 @@ function effect(now) {
   });
   if (energy < .004) return false;
   // 3. Gaussian Blur e Colorama em cada cópia; a curta fica por cima da longa
-  const d = img.data, pal = lut[light() ? 'light' : 'dark']; d.fill(0);
+  const pal = lut[light() ? 'light' : 'dark'];
   ECHO.forEach((e, L) => {
     const w = work[L] && work[L].length === acc[L].length ? work[L] : (work[L] = new Float32Array(acc[L].length));
     for (let i = 0; i < w.length; i++) w[i] = Math.min(1, acc[L][i]);
     blur(w, bw, bh, e.blur * sc * R / 2);
+  });
+  if (shot = gpu?.(work, pal)) return true;
+  shot = out; const d = img.data; d.fill(0);
+  ECHO.forEach((e, L) => {
+    const w = work[L];
     for (let i = 0, j = 0; i < w.length; i++, j += 4) {
       const al = w[i]; if (al < .003) continue;
       const k = (al * 255 | 0) * 3, ba = d[j + 3] / 255, oa = al + ba * (1 - al);
@@ -201,10 +242,10 @@ function draw(now) {
   const hot = !still && effect(now);
   if (hot) {
     cx.imageSmoothingEnabled = true; cx.imageSmoothingQuality = 'high';
-    cx.drawImage(out, 0, 0, W, H);
+    cx.drawImage(shot, 0, 0, W, H);
     // Glow (cores originais, raio 75, intensidade 0.3, somado): o buffer reduzido e ampliado faz o brilho largo
     if (!lit) {
-      tny.clearRect(0, 0, tiny.width, tiny.height); tny.drawImage(out, 0, 0, tiny.width, tiny.height);
+      tny.clearRect(0, 0, tiny.width, tiny.height); tny.drawImage(shot, 0, 0, tiny.width, tiny.height);
       cx.globalCompositeOperation = 'lighter'; cx.globalAlpha = GLOW.intensity * 2; cx.drawImage(tiny, 0, 0, W, H);
       cx.globalCompositeOperation = 'source-over'; cx.globalAlpha = 1;
     }
@@ -264,9 +305,12 @@ bulbs.forEach(b => b.onclick = () => {
 });
 
 // ---------- os loops só tocam quando estão na tela
-if (!still) {
-  const io = new IntersectionObserver(es => es.forEach(e => { e.isIntersecting ? e.target.play().catch(() => {}) : e.target.pause(); }), { threshold: .25 });
-  document.querySelectorAll('.tile video').forEach(v => io.observe(v));
+if (loops) {
+  const on = new Set, go = v => v.play().catch(() => {});
+  const io = new IntersectionObserver(es => es.forEach(e => { const v = e.target; if (e.isIntersecting) { on.add(v); go(v); } else { on.delete(v); v.pause(); } }), { threshold: .15 });
+  document.querySelectorAll('.tile video').forEach(v => { v.muted = true; io.observe(v); });
+  // celular em economia de bateria só deixa tocar depois do primeiro toque
+  addEventListener('touchend', () => on.forEach(go), { once: true, passive: true });
 }
 
 // ---------- visualizador
@@ -280,7 +324,8 @@ function show(v) {
   if (!v.e) el.onloadedmetadata = () => { el.loop = el.duration < 12; }; // vinhetas curtas repetem
   box.append(el);
   const p = window.P[cur]; $('#vn').textContent = v.n || p.n; $('#vr').textContent = v.f || p.r;
-  if (!v.e) el.play().catch(() => {});
+  // se o navegador barrar o vídeo com som, começa mudo (o som liga nos controles)
+  if (!v.e) el.play().catch(e => { if (e.name === 'NotAllowedError') { el.muted = true; el.play().catch(() => {}); } });
   [...$('#vm').children].forEach(b => b.setAttribute('aria-pressed', b.dataset.v === v.id));
 }
 function open(id, vid) {
